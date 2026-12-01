@@ -4,6 +4,7 @@ import {
   compile,
   consume,
   consumeAny,
+  consumeUntil,
   type Context,
   createParser,
   createToken,
@@ -20,6 +21,7 @@ import {
   skipIn,
   UNEXPECTED,
   zeroOrMany,
+  zeroOrManySep,
   zeroOrOne,
 } from "../src/nanolex.ts";
 
@@ -154,6 +156,41 @@ Deno.test("compiled combinators preserve values, errors, progress and rollback",
       pos: 0,
     },
     {
+      name: "separated repeat first rollback",
+      grammar: zeroOrManySep(consumeUntil(B), consume(A)),
+      tokens: ["a"],
+      result: [[], null],
+      pos: 0,
+    },
+    {
+      name: "separated repeat separator rollback",
+      grammar: zeroOrManySep(consume(A), movingFailure),
+      tokens: ["a", "b"],
+      result: [["a"], null],
+      pos: 1,
+    },
+    {
+      name: "separated repeat progress",
+      grammar: zeroOrManySep(and([]), and([])),
+      tokens: [],
+      result: [0, INFINITE_LOOP],
+      pos: 0,
+    },
+    {
+      name: "separated repeat nullable first item",
+      grammar: zeroOrManySep(zeroOrOne(consume(A)), consume(B)),
+      tokens: [],
+      result: [[undefined], null],
+      pos: 0,
+    },
+    {
+      name: "separated repeat trailing separator",
+      grammar: zeroOrManySep(consume(A), consume(B)),
+      tokens: ["a", "b", "a", "b"],
+      result: [["a", "a"], null],
+      pos: 3,
+    },
+    {
       name: "fold",
       grammar: fold(consume(A), consume(B), (a, b) => a + b),
       tokens: ["a", "b", "b", "c"],
@@ -274,6 +311,18 @@ Deno.test("compiled combinators preserve values, errors, progress and rollback",
       );
       assert.equal(ctx.pos, item.pos, item.name);
     }
+  }
+});
+
+Deno.test("separated repeats do not swallow moving failures", () => {
+  for (const optimized of [false, true]) {
+    const parser = createParser(
+      [A, B],
+      { LIST: () => zeroOrManySep(consumeUntil(B), consume(A)) },
+      undefined,
+      { compile: optimized },
+    );
+    assert.throws(() => parser("LIST", "a"), /expected EOF/);
   }
 });
 

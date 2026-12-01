@@ -662,26 +662,31 @@ export function zeroOrManySep(
     const values: any[] = [];
     let first = true;
     while (true) {
-      if (!first && until) {
+      const repeated = !first;
+      if (repeated && until) {
         const save = ctx.pos;
         const u = until(ctx);
         ctx.pos = save;
         if (u[1] === null) break;
       }
       const startPos = ctx.pos;
-      if (!first) {
+      if (repeated) {
         const sepRes = sep(ctx);
         if (sepRes[1] !== null) {
+          ctx.pos = startPos;
           break;
         }
       }
       const res = rule(ctx);
       if (res[1] !== null) {
-        if (!first) ctx.pos = startPos;
+        ctx.pos = startPos;
         break;
       }
       values.push(res[0]);
       first = false;
+      if (repeated && ctx.pos === startPos) {
+        return [ctx.pos, INFINITE_LOOP];
+      }
     }
     return [transform ? transform(values) : values, null];
   };
