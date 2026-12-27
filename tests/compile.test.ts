@@ -14,6 +14,8 @@ import {
   INFINITE_LOOP,
   map,
   not,
+  oneOrMany,
+  oneOrManySep,
   or,
   peek,
   rule,
@@ -154,6 +156,53 @@ Deno.test("compiled combinators preserve values, errors, progress and rollback",
       pos: 0,
     },
     {
+      name: "required item before until",
+      grammar: oneOrMany(consumeAny(), (xs) => xs.join(""), consume(A)),
+      tokens: ["a", "b", "a"],
+      result: ["ab", null],
+      pos: 2,
+    },
+    {
+      name: "required item fails after moving",
+      grammar: oneOrManySep(map(movingFailure, () => 0), consume(B)),
+      tokens: ["b"],
+      result: [1, C],
+      pos: 0,
+    },
+    {
+      name: "until looks ahead before the separator",
+      grammar: oneOrManySep(
+        consumeAny(),
+        consume(B),
+        (xs) => xs.join(""),
+        and([consume(B), consume(C)]),
+      ),
+      tokens: ["a", "b", "a", "b", "c"],
+      result: ["aa", null],
+      pos: 3,
+    },
+    {
+      name: "failed separator rolls back",
+      grammar: oneOrManySep(consume(A), movingFailure),
+      tokens: ["a", "c"],
+      result: [["a"], null],
+      pos: 1,
+    },
+    {
+      name: "zero-width separator with advancing items",
+      grammar: oneOrManySep(consume(A), peek(consume(A))),
+      tokens: ["a", "a"],
+      result: [["a", "a"], null],
+      pos: 2,
+    },
+    {
+      name: "zero-width items with advancing separators",
+      grammar: oneOrManySep(peek(consume(A)), consume(A)),
+      tokens: ["a", "a"],
+      result: [["a", "a"], null],
+      pos: 1,
+    },
+    {
       name: "fold",
       grammar: fold(consume(A), consume(B), (a, b) => a + b),
       tokens: ["a", "b", "b", "c"],
@@ -274,6 +323,88 @@ Deno.test("compiled combinators preserve values, errors, progress and rollback",
       );
       assert.equal(ctx.pos, item.pos, item.name);
     }
+  }
+});
+
+Deno.test("required repetitions restore the start and report where progress stopped", () => {
+  const item = zeroOrOne(consume(A));
+  const unexpected = () => assert.fail("transformed a failed repetition");
+  for (
+    const grammar of [
+      oneOrMany(item, unexpected),
+      oneOrManySep(item, zeroOrOne(consume(B)), unexpected),
+    ]
+  ) {
+    for (const run of [grammar, compile(grammar)]) {
+      const ctx = context(["c", "a", "a"]);
+      ctx.pos = 1;
+      assert.deepEqual(run(ctx), [3, INFINITE_LOOP]);
+      assert.equal(ctx.pos, 1);
+    }
+  }
+});
+
+Deno.test("separated items preserve custom receivers, effects and trailing rollback", () => {
+  const calls: string[] = [];
+  const consumeB = consume(B);
+  const item: Grammar<number> = function (this: unknown, ctx) {
+    assert.ok(Array.isArray(this));
+    if (ctx.pos === 0) {
+      assert.equal(this[0], item);
+      assert.equal(typeof this[1], "function");
+    } else {
+      assert.deepEqual(this, [sep, item]);
+    }
+    const pos = ctx.pos++;
+    calls.push(`item ${pos}`);
+    return ctx.tokens[pos] === "a" ? [pos, null] : [pos, A];
+  };
+  const sep: Grammar<string> = function (this: unknown, ctx) {
+    assert.deepEqual(this, [sep, item]);
+    calls.push(`sep ${ctx.pos}`);
+    return consumeB(ctx);
+  };
+  const grammar = oneOrManySep(item, sep, (values) => {
+    calls.push("transform");
+    return values;
+  });
+  for (const run of [grammar, compile(grammar)]) {
+    calls.length = 0;
+    const ctx = context(["a", "b", "a", "b", "c"]);
+    assert.deepEqual(run(ctx), [[0, 2], null]);
+    assert.equal(ctx.pos, 3);
+    assert.deepEqual(calls, [
+      "item 0",
+      "sep 1",
+      "item 2",
+      "sep 3",
+      "item 4",
+      "transform",
+    ]);
+  }
+});
+
+Deno.test("nested repetitions keep independent arrays and leave trailing trivia and separators", () => {
+  const space = createToken(" ");
+  for (const optimized of [false, true]) {
+    const parser = createParser(
+      [A, B, space],
+      {
+        LIST: () =>
+          and([
+            oneOrManySep(oneOrMany(consume(A)), consume(B)),
+            consumeAny(),
+            consume(B),
+          ]),
+      },
+      () => consume(space),
+      { compile: optimized },
+    );
+    const first = parser("LIST", "a b aa b");
+    const second = parser("LIST", "a b");
+    assert.deepEqual(first, [[["a"], ["a", "a"]], " ", "b"]);
+    assert.deepEqual(second, [[["a"]], " ", "b"]);
+    assert.notEqual(first[0][0], second[0][0]);
   }
 });
 
