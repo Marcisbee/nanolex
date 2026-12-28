@@ -613,8 +613,38 @@ export function zeroOrMany(
   transform?: (vs: any[]) => unknown,
   until?: Grammar<any>,
 ): Grammar<any> {
-  return describe({ kind: "zeroOrMany", rule, transform, until }, (ctx) => {
-    const values: any[] = [];
+  return repeat(rule, transform, until);
+}
+
+// A required first item precedes the until check and seeds the result array.
+function repeat(
+  rule: Grammar<any>,
+  transform?: (vs: any[]) => unknown,
+  until?: Grammar<any>,
+  initial?: Grammar<any>,
+): Grammar<any> {
+  // Custom first rules can observe the enclosing sequence as their receiver.
+  if (initial && !recipes.has(initial)) {
+    const rest = zeroOrMany(rule, undefined, until);
+    return and([initial, rest], ([head, tail]) => {
+      const values = [head, ...tail];
+      return transform ? transform(values) : values;
+    });
+  }
+  const recipe = { kind: "repeat", rule, transform, until, initial };
+  return describe(recipe, (ctx) => {
+    const start = ctx.pos;
+    let values: any[];
+    if (initial) {
+      const first = initial(ctx);
+      if (first[1] !== null) {
+        ctx.pos = start;
+        return first;
+      }
+      values = [first[0]];
+    } else {
+      values = [];
+    }
     while (true) {
       if (until) {
         const save = ctx.pos;
@@ -630,7 +660,8 @@ export function zeroOrMany(
       }
       values.push(res[0]);
       if (ctx.pos === startPos) {
-        return [ctx.pos, INFINITE_LOOP];
+        if (initial) ctx.pos = start;
+        return [startPos, INFINITE_LOOP];
       }
     }
     return [transform ? transform(values) : values, null];
@@ -705,11 +736,7 @@ export function oneOrMany(
   transform?: (vs: any[]) => unknown,
   until?: Grammar<any>,
 ): Grammar<any> {
-  return and(
-    [rule, zeroOrMany(rule, undefined, until)],
-    ([first, rest]) =>
-      (transform ? transform([first, ...rest]) : [first, ...rest]) as any,
-  );
+  return repeat(rule, transform, until, rule);
 }
 
 /**
@@ -733,18 +760,14 @@ export function oneOrManySep(
   transform?: (vs: any[]) => unknown,
   until?: Grammar<any>,
 ): Grammar<any> {
-  return and(
-    [
-      rule,
-      zeroOrMany(
-        and([sep, rule]),
-        (seps) => seps.map((s) => s[1]),
-        until,
-      ),
-    ],
-    ([first, rest]) =>
-      (transform ? transform([first, ...rest]) : [first, ...rest]) as any,
-  );
+  // Keep the sequence receiver for custom grammars, but discard separator
+  // values immediately. The repeat loop rolls back the whole pair on failure.
+  const pair = [sep, rule];
+  const next = describe({ kind: "separated", pair }, (ctx) => {
+    const separator = pair[0](ctx);
+    return separator[1] === null ? pair[1](ctx) : separator;
+  });
+  return repeat(next, transform, until, rule);
 }
 
 /**
@@ -1079,6 +1102,10 @@ export function compile<T>(grammar: Grammar<T>): Grammar<T> {
         callable(r.transform)
       }(s.v,c,${start});`;
     }
+    if (r.kind === "separated") {
+      const pair = bind(r.pair);
+      return emit(r.pair[0], fail, pair) + emit(r.pair[1], fail, pair);
+    }
     if (r.kind === "and") {
       const start = variable();
       let code = `const ${start}=c.pos;`;
@@ -1126,16 +1153,16 @@ export function compile<T>(grammar: Grammar<T>): Grammar<T> {
       else if (r.transform) code += `s.v=${callable(r.transform)}(s.v);`;
       return code + "}";
     }
-    if (r.kind === "zeroOrMany" || r.kind === "fold") {
+    if (r.kind === "repeat" || r.kind === "fold") {
       const folded = r.kind === "fold",
         start = variable(),
         values = variable(),
         loop = variable(),
         pos = variable();
       let code = `const ${start}=c.pos;`;
-      if (folded) code += emit(r.initial, `c.pos=${start};${fail}`);
+      if (r.initial) code += emit(r.initial, `c.pos=${start};${fail}`);
       code += `let ${values}=${
-        folded ? "s.v" : "[]"
+        folded ? "s.v" : r.initial ? "[s.v]" : "[]"
       };${loop}:while(true){const ${pos}=c.pos;`;
       if (r.until) {
         const check = variable();
@@ -1147,7 +1174,7 @@ export function compile<T>(grammar: Grammar<T>): Grammar<T> {
       // Match zeroOrMany's transform/progress order; fold checks before combine.
       if (!folded) code += `${values}.push(s.v);`;
       code += `if(c.pos===${pos}){s.p=${pos};s.e=${infinite};${
-        folded ? `c.pos=${start};` : ""
+        r.initial ? `c.pos=${start};` : ""
       }${fail}}`;
       if (folded) code += `${values}=${callable(r.combine)}(${values},s.v);`;
       code += `}s.v=${
